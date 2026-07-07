@@ -38,6 +38,7 @@ from src.config import (
     normalize_news_strategy_profile,
     resolve_news_window_days,
 )
+from src.services.market_symbol_utils import split_suffix_symbol
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
@@ -282,6 +283,111 @@ class BaseSearchProvider(ABC):
             SearchResponse 对象
         """
         return self._execute_search(query, max_results=max_results, days=days)
+
+
+class FinMindNewsProvider(BaseSearchProvider):
+    """FinMind Taiwan stock news provider.
+
+    This provider only handles explicit Yahoo Taiwan suffix symbols such as
+    ``2330.TW`` and ``6505.TWO``. Bare numeric symbols are ignored to avoid
+    colliding with A-share semantics elsewhere in the project.
+    """
+
+    _BASE_URL = "https://api.finmindtrade.com/api/v4/data"
+    _TW_SUFFIX_RE = re.compile(r"\b(\d{4,6})\.(TW|TWO)\b", re.IGNORECASE)
+
+    def __init__(self, api_keys: List[str]):
+        super().__init__(api_keys, "FinMind")
+
+    @classmethod
+    def _extract_stock_id(cls, query: str) -> Optional[str]:
+        match = cls._TW_SUFFIX_RE.search(query or "")
+        if not match:
+            return None
+        symbol = f"{match.group(1)}.{match.group(2)}"
+        parts = split_suffix_symbol(symbol)
+        if parts is None:
+            return None
+        base, suffix = parts
+        if suffix not in {"TW", "TWO"}:
+            return None
+        return base
+
+    @staticmethod
+    def _safe_text(value: Any) -> str:
+        return str(value or "").strip()
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        stock_id = self._extract_stock_id(query)
+        if not stock_id:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=True,
+                error_message="FinMind supports explicit Taiwan suffix symbols only",
+            )
+
+        end_date = datetime.now().date()
+        start_date = end_date - timedelta(days=max(1, int(days)))
+        headers = {"Authorization": f"Bearer {api_key}"}
+        params = {
+            "dataset": "TaiwanStockNews",
+            "data_id": stock_id,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+        }
+        resp = _get_with_retry(self._BASE_URL, headers=headers, params=params, timeout=10)
+        if resp.status_code == 402:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="FinMind API usage limit reached",
+            )
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("status") not in (None, 200, "200"):
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=self._safe_text(payload.get("msg")) or "FinMind API error",
+            )
+
+        items = payload.get("data") or []
+        results: List[SearchResult] = []
+        seen_urls: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            title = self._safe_text(item.get("title"))
+            url = self._safe_text(item.get("link") or item.get("url"))
+            if not title or not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            snippet = self._safe_text(item.get("description"))
+            source = self._safe_text(item.get("source")) or "FinMind"
+            published = self._safe_text(item.get("date")) or None
+            results.append(
+                SearchResult(
+                    title=title,
+                    snippet=snippet,
+                    url=url,
+                    source=source,
+                    published_date=published,
+                )
+            )
+
+        results.sort(key=lambda r: r.published_date or "", reverse=True)
+        return SearchResponse(
+            query=query,
+            results=results[:max_results],
+            provider=self.name,
+            success=True,
+        )
 
 
 class TavilySearchProvider(BaseSearchProvider):
@@ -2261,6 +2367,7 @@ class SearchService:
         anspire_keys: Optional[List[str]] = None,
         brave_keys: Optional[List[str]] = None,
         serpapi_keys: Optional[List[str]] = None,
+        finmind_keys: Optional[List[str]] = None,
         minimax_keys: Optional[List[str]] = None,
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = True,
@@ -2302,6 +2409,12 @@ class SearchService:
 
         # 初始化搜索引擎（按优先级排序）
         # 1. Bocha 优先（中文搜索优化，AI摘要）
+        # FinMind Taiwan stock news is structured, so try it before generic web
+        # search. It only returns results for explicit .TW/.TWO query symbols.
+        if finmind_keys:
+            self._providers.append(FinMindNewsProvider(finmind_keys))
+            logger.info("已配置 FinMind 台股新闻资料，共 %s 个 API Token", len(finmind_keys))
+
         if bocha_keys:
             self._providers.append(BochaSearchProvider(bocha_keys))
             logger.info(f"已配置 Bocha 搜索，共 {len(bocha_keys)} 个 API Key")
@@ -4451,6 +4564,7 @@ def get_search_service() -> SearchService:
                     anspire_keys=config.anspire_api_keys,
                     brave_keys=config.brave_api_keys,
                     serpapi_keys=config.serpapi_keys,
+                    finmind_keys=config.finmind_api_keys,
                     minimax_keys=config.minimax_api_keys,
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
